@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>一天排班 · 人工／快捷／休息</title>
+<title>一天排班 · 人工／快捷／备勤</title>
 <style>
   :root {
     --navy: #1b3358;
@@ -154,7 +154,7 @@
   <aside class="panel">
     <div class="brand">
       <div class="brand-title">一天排班</div>
-      <div class="brand-sub">人工 · 快捷 · 休息 三类轮转｜岗位优先不空</div>
+      <div class="brand-sub">人工 · 快捷 · 备勤 三类轮转｜岗位优先不空</div>
     </div>
 
     <div class="group">
@@ -197,7 +197,7 @@
         <label>自助后</label>
         <div class="stepper" data-key="zizhuhou"><button data-d="-1">−</button><span id="vZizhuhou">1</span><button data-d="1">＋</button></div>
       </div>
-      <div class="hint">人工岗建议 1~2 人：1 人时 8 人正好两轮倒，人人上勤后都能歇一轮；人手不够时系统会自动压岗保满。</div>
+      <div class="hint">人工岗建议 1~2 人：1 人时 8 人正好两轮倒，人人上勤后都能备勤一轮；人手不够时系统会自动压岗保满。</div>
     </div>
 
     <div class="group">
@@ -207,11 +207,11 @@
         <div class="stepper" data-key="duty"><button data-d="-5">−</button><span id="vDuty">50</span><button data-d="5">＋</button></div>
       </div>
       <div class="field">
-        <label>人工后最短休息</label>
+        <label>人工后最短备勤</label>
         <div class="stepper" data-key="restManual"><button data-d="-5">−</button><span id="vRestManual">10</span><button data-d="5">＋</button></div>
       </div>
       <div class="field">
-        <label>快捷后最短休息</label>
+        <label>快捷后最短备勤</label>
         <div class="stepper" data-key="restExpress"><button data-d="-5">−</button><span id="vRestExpress">30</span><button data-d="5">＋</button></div>
       </div>
     </div>
@@ -250,24 +250,34 @@
       <div class="notice" id="notice"></div>
     </div>
 
-    <div class="foot">人工 → 快捷 → 休息 循环　·　每轮 <span id="footDuty">50</span> 分钟　·　岗位优先不空，「补」= 上一轮刚下勤被叫回</div>
+    <div class="foot">人工 → 快捷 → 备勤 循环　·　每轮 <span id="footDuty">50</span> 分钟　·　首轮随机定序，之后按队列顺序轮，岗位优先不空　·　「补」= 上一轮刚下勤被叫回</div>
   </main>
 </div>
 
 <script>
 /**
- * 一天排班核心算法 v4（保岗优先 + 弹性休息）
+ * 一天排班核心算法 v5（保岗优先 + 队列顺序轮转 + 首轮随机）
  *
  * 规则：
  *   1. 班次切成若干「轮次」，每轮上勤 duty 分钟（默认 50），末轮可短于 duty
  *   2. 岗位：人工岗（可 1~2 人）、快捷三岗（分流 / 自助前 / 自助后）
  *   3. 硬规则：只要人够，每个岗位每一轮都必须有人 —— 岗位不空
- *   4. 软规则：能休就休。优先派「已休息足够 + 上一轮没上勤」的人；
- *      人手不够时才叫回刚下勤的人（标记「补」= 连勤），叫回顺序按连勤次数少的先
- *   5. 人工岗弹性：人数不足时自动把人工岗从 N 人压到更少（最低 1 人→仍不够就 0），
+ *   4. 顺序：第一轮的人员顺序随机打散（每次生成可换），之后固定一个轮转队列：
+ *      本轮没上勤的人排在队首，本轮上勤的人排到队尾，按队列先后派人 —— 有秩序、可预期
+ *   5. 大类交替：同一人尽量 人工 → 快捷 → 备勤 这样转，不让人连续待在同一大类
+ *   6. 连勤控制：人手不够时叫回刚下勤的人，按「连勤次数少的先」+ 队列顺序，
+ *      避免总是同一个人被反复叫回
+ *   7. 人工岗弹性：人数不足时自动把人工岗从 N 人压到更少（最低 1 人→仍不够就 0），
  *      先保住快捷三岗
- *   6. 选人偏好：上次干另一大类（人工↔快捷）的先上；快捷子岗不连续重复；上勤次数少的先上
  */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    var t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
 
 var POST_DEFS = [
   { key: 'manual', name: '人工', title: '人工岗', short: '人工', type: 'manual', color: '#3b6ef5', soft: '#e8efff', text: '#1d47b8' },
@@ -276,7 +286,7 @@ var POST_DEFS = [
   { key: 'zizhuhou', name: '自助后', title: '自助后', short: '后', type: 'express', color: '#7b52d8', soft: '#f0eaff', text: '#5534a5' }
 ];
 
-var REST_DEF = { key: 'rest', name: '休息', title: '休息', short: '休', color: '#9aa5b6', soft: '#eef1f6', text: '#5f6c80' };
+var REST_DEF = { key: 'rest', name: '备勤', title: '备勤', short: '备', color: '#9aa5b6', soft: '#eef1f6', text: '#5f6c80' };
 
 function pad2(n) { return n < 10 ? '0' + n : '' + n; }
 
@@ -331,24 +341,9 @@ function normalize(cfg) {
     people: c.people && c.people.length ? c.people : defaultPeople(parseInt(c.headcount, 10) || 8),
     duty: Math.max(1, parseInt(c.duty, 10) || 50),
     restManual: Math.max(0, parseInt(c.restManual, 10) || 0),
-    restExpress: Math.max(0, parseInt(c.restExpress, 10) || 0)
+    restExpress: Math.max(0, parseInt(c.restExpress, 10) || 0),
+    seed: (c.seed === undefined || c.seed === null) ? 1 : (parseInt(c.seed, 10) || 0)
   };
-}
-
-// 候选排序：force=true 用于「不得不叫回」的人
-function cmpPerson(a, b, grp, force) {
-  if (force && a.runCount !== b.runCount) return a.runCount - b.runCount; // 连得少的先补
-  var ta = a.lastType === grp.def.type ? 1 : 0;
-  var tb = b.lastType === grp.def.type ? 1 : 0;
-  if (ta !== tb) return ta - tb; // 上次干另一大类的先上（人工↔快捷轮换）
-  if (grp.key !== 'manual') {
-    var sa = a.lastSlot === grp.key ? 1 : 0;
-    var sb = b.lastSlot === grp.key ? 1 : 0;
-    if (sa !== sb) return sa - sb; // 快捷子岗不连续重复
-  }
-  if (a.workCount !== b.workCount) return a.workCount - b.workCount;
-  if (a.lastWave !== b.lastWave) return a.lastWave - b.lastWave;
-  return a.i - b.i;
 }
 
 function buildSchedule(cfg) {
@@ -375,6 +370,46 @@ function buildSchedule(cfg) {
 
   var total = persons.length;
 
+  // 轮转队列：首轮随机打散（seed 决定），之后按顺序轮
+  var rnd = mulberry32((C.seed | 0) || 1);
+  var initOrder = [];
+  for (var q0 = 0; q0 < total; q0++) initOrder.push(q0);
+  for (var q1 = initOrder.length - 1; q1 > 0; q1--) {
+    var qj = Math.floor(rnd() * (q1 + 1));
+    var qt = initOrder[q1]; initOrder[q1] = initOrder[qj]; initOrder[qj] = qt;
+  }
+  var queue = initOrder.slice();
+
+  function queuePos(p) {
+    var k = queue.indexOf(p.i);
+    return k < 0 ? 9999 : k;
+  }
+
+  // 候选排序：force=true 用于「不得不叫回」的人
+  function orderPool(pool, grp, force) {
+    var arr = pool.slice();
+    arr.sort(function (a, b) { return cmpPerson(a, b, grp, force); });
+    return arr;
+  }
+
+  function cmpPerson(a, b, grp, force) {
+    if (force) {
+      if (a.forcedCount !== b.forcedCount) return a.forcedCount - b.forcedCount; // 连勤次数少的先补
+      if (a.runCount !== b.runCount) return a.runCount - b.runCount;
+    }
+    var ta = a.lastType === grp.def.type ? 1 : 0;
+    var tb = b.lastType === grp.def.type ? 1 : 0;
+    if (ta !== tb) return ta - tb; // 上次干另一大类的先上（人工↔快捷交替）
+    if (grp.key !== 'manual') {
+      var sa = a.lastSlot === grp.key ? 1 : 0;
+      var sb = b.lastSlot === grp.key ? 1 : 0;
+      if (sa !== sb) return sa - sb; // 快捷子岗不连续重复
+    }
+    var pa = queuePos(a), pb = queuePos(b);
+    if (pa !== pb) return pa - pb; // 按队列顺序：没上勤的在前，上过的排到队尾
+    return a.i - b.i;
+  }
+
   // 岗位弹性：人不够时按「人工1 → 分流 → 自助前 → 自助后 → 人工第2人…」的顺序保岗
   var plannedNeed = (function () {
     var slots = [];
@@ -390,7 +425,6 @@ function buildSchedule(cfg) {
     return out;
   })();
 
-  var quickNeed = plannedNeed.fenliu + plannedNeed.zizhuqian + plannedNeed.zizhuhou;
   var reduced = plannedNeed.manual < C.counts.manual ||
     plannedNeed.fenliu < C.counts.fenliu ||
     plannedNeed.zizhuqian < C.counts.zizhuqian ||
@@ -409,7 +443,6 @@ function buildSchedule(cfg) {
       else fallback.push(p);
     });
 
-    // 岗位人数（已按人手做过弹性调整）
     var manualWant = C.counts.manual;
     var manualNeed = plannedNeed.manual;
 
@@ -424,14 +457,12 @@ function buildSchedule(cfg) {
       if (grp.need <= 0) { grp.people = []; grp.got = 0; return; }
 
       var pool = ready.filter(function (p) { return !used[p.i]; });
-      pool.sort(function (a, b) { return cmpPerson(a, b, grp, false); });
-      var picked = pool.slice(0, grp.need);
+      var picked = orderPool(pool, grp, false).slice(0, grp.need);
 
       var short = grp.need - picked.length;
       if (short > 0) {
         var fp = fallback.filter(function (p) { return !used[p.i]; });
-        fp.sort(function (a, b) { return cmpPerson(a, b, grp, true); });
-        var extra = fp.slice(0, short);
+        var extra = orderPool(fp, grp, true).slice(0, short);
         extra.forEach(function (p) { p._forced = true; });
         picked = picked.concat(extra);
       }
@@ -467,12 +498,23 @@ function buildSchedule(cfg) {
         restPeople.push({ i: p.i, name: p.name });
         if (!p.cells[w.index]) {
           p.cells[w.index] = {
-            role: 'rest', slotKey: 'rest', slotName: '休息', shortName: '休',
+            role: 'rest', slotKey: 'rest', slotName: '备勤', shortName: '备',
             color: REST_DEF.color, soft: REST_DEF.soft, text: REST_DEF.text, dur: w.dur, forced: false
           };
         }
       }
     });
+
+    // 队列更新：本波上勤的人排到队尾（保持相对顺序），备勤的人留在队首
+    var workedIds = [];
+    groups.forEach(function (g) {
+      g.people.forEach(function (p) { workedIds.push(p.i); });
+    });
+    if (workedIds.length && queue.length === total) {
+      var stay = queue.filter(function (id) { return workedIds.indexOf(id) < 0; });
+      var workedKeep = queue.filter(function (id) { return workedIds.indexOf(id) >= 0; });
+      queue = stay.concat(workedKeep);
+    }
 
     var vacancies = [];
     groups.forEach(function (g) {
@@ -521,7 +563,7 @@ function buildSchedule(cfg) {
     for (var k = 0; k < waves.length; k++) {
       if (!P.cells[k]) {
         P.cells[k] = {
-          role: 'rest', slotKey: 'rest', slotName: '休息', shortName: '休',
+          role: 'rest', slotKey: 'rest', slotName: '备勤', shortName: '备',
           color: REST_DEF.color, soft: REST_DEF.soft, text: REST_DEF.text, dur: waves[k].dur, forced: false
         };
       }
@@ -573,14 +615,14 @@ function buildSchedule(cfg) {
   };
 }
 
-// 「人人上勤后都休一轮」所需人数（不允许连勤，看最少几人能每轮满岗）；找不到返回 -1
+// 「人人上勤后都备勤一轮」所需人数（不允许连勤，看最少几人能每轮满岗）；找不到返回 -1
 function minHeadcountFor(cfg, maxTry) {
   var limit = maxTry || 60;
   for (var n = 1; n <= limit; n++) {
     var r = buildSchedule({
       start: cfg.start, end: cfg.end, counts: cfg.counts, duty: cfg.duty,
       restManual: cfg.restManual, restExpress: cfg.restExpress,
-      people: defaultPeople(n)
+      people: defaultPeople(n), seed: cfg.seed
     });
     if (r.stats.vacancyTimes === 0 && r.stats.forcedTimes === 0) return n;
   }
@@ -599,7 +641,7 @@ function waveText(res) {
       if (names.length < g.need) s += '（缺' + (g.need - names.length) + '人）';
       seg.push(s);
     });
-    if (w.rest.length) seg.push('休息：' + w.rest.map(function (p) { return p.name; }).join('、'));
+    if (w.rest.length) seg.push('备勤：' + w.rest.map(function (p) { return p.name; }).join('、'));
     lines.push(w.timeText + '　' + w.durText);
     lines.push('　' + seg.join('　|　'));
   });
@@ -643,7 +685,7 @@ if (typeof window !== 'undefined') {
     start: '08:00', end: '10:00', headcount: 8, manual: 1,
     fenliu: 1, zizhuqian: 1, zizhuhou: 1,
     duty: 50, restManual: 10, restExpress: 30,
-    names: '', view: 'groups'
+    names: '', view: 'groups', seed: Math.floor(Math.random() * 1000000000)
   };
   var last = null;
 
@@ -655,7 +697,8 @@ if (typeof window !== 'undefined') {
       start: state.start, end: state.end,
       counts: { manual: state.manual, fenliu: state.fenliu, zizhuqian: state.zizhuqian, zizhuhou: state.zizhuhou },
       duty: state.duty, restManual: state.restManual, restExpress: state.restExpress,
-      people: names.length ? names : S.defaultPeople(state.headcount)
+      people: names.length ? names : S.defaultPeople(state.headcount),
+      seed: state.seed
     };
   }
 
@@ -677,27 +720,27 @@ if (typeof window !== 'undefined') {
     }
     if (st.vacancyTimes > 0) return '有 ' + st.vacancyTimes + ' 个岗次没人，需要加人或减少岗位。';
     if (st.forcedTimes > 0) {
-      var zero = S.minHeadcountFor({ counts: c.counts, start: base.start, end: base.end, duty: base.duty, restManual: base.restManual, restExpress: base.restExpress }, 40);
+      var zero = S.minHeadcountFor({ counts: c.counts, start: base.start, end: base.end, duty: base.duty, restManual: base.restManual, restExpress: base.restExpress, seed: c.seed }, 40);
       var altCounts = { manual: 1, fenliu: c.counts.fenliu, zizhuqian: c.counts.zizhuqian, zizhuhou: c.counts.zizhuhou };
       var alt = c.counts.manual > 1
-        ? S.minHeadcountFor({ counts: altCounts, start: base.start, end: base.end, duty: base.duty, restManual: base.restManual, restExpress: base.restExpress }, 40)
+        ? S.minHeadcountFor({ counts: altCounts, start: base.start, end: base.end, duty: base.duty, restManual: base.restManual, restExpress: base.restExpress, seed: c.seed }, 40)
         : -1;
       var t = '每轮 ' + st.plannedCount + ' 个岗都有人；有 ' + st.forcedTimes + ' 人次连勤（上一轮刚下勤又被叫回顶岗）。';
       if (zero > 0 && zero > st.peopleCount) {
-        t += '想做到人人上勤后都休一轮，需要 ' + zero + ' 人';
+        t += '想做到人人上勤后都备勤一轮，需要 ' + zero + ' 人';
         if (alt > 0 && alt <= st.peopleCount) {
           t += '；或把人工岗减到 1 人（共 ' + (st.plannedCount - c.counts.manual + 1) + ' 个岗），' + st.peopleCount + ' 人刚好两轮倒，不会有人连勤。';
         } else {
           t += '。';
         }
       } else if (alt > 0 && alt <= st.peopleCount) {
-        t += '把人工岗减到 1 人就能做到人人上勤后都休一轮。';
+        t += '把人工岗减到 1 人就能做到人人上勤后都备勤一轮。';
       } else {
         t += '可以加人，或把每轮上勤时长改短一些。';
       }
       return t;
     }
-    return '每轮 ' + st.plannedCount + ' 个岗都有人，' + st.peopleCount + ' 人轮得开，人人上勤后都休了一轮。';
+    return '每轮 ' + st.plannedCount + ' 个岗都有人，' + st.peopleCount + ' 人轮得开，人人上勤后都备勤了一轮。';
   }
 
   function render() {
@@ -737,7 +780,7 @@ if (typeof window !== 'undefined') {
           '</div></div>';
       });
       html += '<div class="grp"><div class="grp-label"><span class="dot" style="background:#9aa5b6"></span>' +
-        '<span class="grp-name">休息</span><span class="grp-count">' + w.rest.length + ' 人</span></div>' +
+        '<span class="grp-name">备勤</span><span class="grp-count">' + w.rest.length + ' 人</span></div>' +
         '<div class="grp-body">' + (w.rest.length ? chips(w.rest, '#f2f4f8', '#7d8899') : '<span class="none">无</span>') +
         '</div></div></div>';
     });
@@ -824,7 +867,10 @@ if (typeof window !== 'undefined') {
     if (n) { state.headcount = n; sync(); }
     render();
   });
-  $('btnGen').addEventListener('click', render);
+  $('btnGen').addEventListener('click', function () {
+    state.seed = Math.floor(Math.random() * 1000000000);
+    render();
+  });
 
   $('btnCopy').addEventListener('click', function () {
     if (!last) return;
