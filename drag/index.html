@@ -82,6 +82,10 @@
   .pin-name { width: 42px; flex: none; font-size: 12px; color: #3a4759; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pchip { font-family: inherit; font-size: 11px; padding: 3px 5px; border-radius: 6px; border: 1px solid var(--line); background: #f7f9fc; color: #8b96a6; cursor: pointer; line-height: 1.3; }
   .pchip.on { background: #e8efff; border-color: #b9cdf5; color: #1d47b8; font-weight: 600; }
+  .mx-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 0; border-top: 1px dashed #e6ebf3; }
+  .mx-row:first-child { border-top: 0; }
+  .mx-row .pin-name { width: 52px; padding-top: 2px; }
+  .mx-row .mchip { margin: 0; font-size: 11px; padding: 3px 6px; }
 
   /* 右侧 */
   .main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
@@ -215,13 +219,13 @@
     </div>
 
     <div class="group">
-      <h3>互斥（不同大类同时上勤）</h3>
+      <h3>互斥（按岗位选人）</h3>
       <div class="field">
-        <label>启用（选 2 人以上）</label>
+        <label>启用（分岗位选人）</label>
         <label class="switch"><input type="checkbox" id="mutexOn" /><span></span></label>
       </div>
       <div class="rules off" id="mutexBox"></div>
-      <div class="hint">选中的人同一轮不会同时待在人工、也不会同时待在快捷（比如一人在人工、另一人在自助前）。人数实在不够时以保岗为先，会在下方提示让步次数。</div>
+      <div class="hint">每行是一个范围，在该行点选的人，同一轮不会同时出现在这个范围里：例如「人工岗」选了张伟、王芳，则同一轮人工岗最多只放其中一人；「快捷整体」选了谁，这几个人不会同时出现在分流／自助前／自助后（跨岗也算）。同一个人可以在多行重复选，互不影响。人数实在不够时以保岗为先，会在下方提示让步次数。</div>
     </div>
 
     <div class="group">
@@ -394,13 +398,45 @@ function normalize(cfg) {
     totalMinutes: e - s,
     counts: counts,
     pins: (c.pins && typeof c.pins === 'object') ? c.pins : {},
-    mutex: Array.isArray(c.mutex) ? c.mutex : [],
+    mutexMap: (function (m) {
+      var out = { manual: [], fenliu: [], zizhuqian: [], zizhuhou: [], express: [] };
+      if (!m || typeof m !== 'object' || Object.prototype.toString.call(m) === '[object Array]') return out;
+      MUTEX_SCOPES.forEach(function (k) {
+        if (Object.prototype.toString.call(m[k]) === '[object Array]') {
+          out[k] = m[k].filter(function (n) { return typeof n === 'string' && n; });
+        }
+      });
+      return out;
+    })(c.mutexMap),
     people: c.people && c.people.length ? c.people : defaultPeople(parseInt(c.headcount, 10) || 8),
     duty: Math.max(1, parseInt(c.duty, 10) || 50),
     restManual: Math.max(0, parseInt(c.restManual, 10) || 0),
     restExpress: Math.max(0, parseInt(c.restExpress, 10) || 0),
     seed: (c.seed === undefined || c.seed === null) ? 1 : (parseInt(c.seed, 10) || 0)
   };
+}
+
+// 互斥范围：四个岗位各一条，快捷三岗再合成一条（快捷整体）
+var MUTEX_SCOPES = ['manual', 'fenliu', 'zizhuqian', 'zizhuhou', 'express'];
+var SCOPE_OF = {
+  manual: ['manual'],
+  fenliu: ['fenliu', 'express'],
+  zizhuqian: ['zizhuqian', 'express'],
+  zizhuhou: ['zizhuhou', 'express']
+};
+function isManual(key) { return key === 'manual'; }
+function scopeHit(p, key) {
+  return !!(p.inScope && (p.inScope[key] || (!isManual(key) && p.inScope.express)));
+}
+function postScopeUsed(usedScopes, key) {
+  return !!(usedScopes[key] || (!isManual(key) && usedScopes.express));
+}
+function blockedByMutex(p, key, usedScopes) {
+  var sc = SCOPE_OF[key] || [key];
+  for (var i = 0; i < sc.length; i++) {
+    if (usedScopes[sc[i]] && p.inScope && p.inScope[sc[i]]) return true;
+  }
+  return false;
 }
 
 function buildSchedule(cfg) {
@@ -426,8 +462,11 @@ function buildSchedule(cfg) {
   }
 
   var PIN_KEYS = { manual: 1, fenliu: 1, zizhuqian: 1, zizhuhou: 1 };
-  var mutexSet = {};
-  (C.mutex || []).forEach(function (n) { mutexSet[n] = 1; });
+  var scopeSet = {};
+  MUTEX_SCOPES.forEach(function (k) { scopeSet[k] = {}; });
+  MUTEX_SCOPES.forEach(function (k) {
+    (C.mutexMap[k] || []).forEach(function (n) { scopeSet[k][n] = 1; });
+  });
   persons.forEach(function (p) {
     var pk = C.pins ? C.pins[p.name] : null;
     var list = [];
@@ -438,7 +477,8 @@ function buildSchedule(cfg) {
     }
     p.pinKeys = list; // 空数组 = 不限制岗位
     p.pinTurn = 0;
-    p.mutex = !!mutexSet[p.name];
+    p.inScope = {};
+    MUTEX_SCOPES.forEach(function (k) { p.inScope[k] = !!scopeSet[k][p.name]; });
   });
 
   function hasPin(p, key) { return p.pinKeys.indexOf(key) >= 0; }
@@ -478,9 +518,10 @@ function buildSchedule(cfg) {
     var pa0 = pinRank(a, grp.key);
     var pb0 = pinRank(b, grp.key);
     if (pa0 !== pb0) return pa0 - pb0; // 锁定此岗（且轮到该岗）的人优先排
-    if (mutexUsed) { // 该大类已有一个互斥成员，尽量换别人
-      var ma = a.mutex ? 1 : 0, mb = b.mutex ? 1 : 0;
-      if (ma !== mb) return ma - mb;
+    if (mutexUsed) { // 该岗位的互斥范围里已经有人了，尽量换别人
+      var sa0 = scopeHit(a, grp.key) ? 1 : 0;
+      var sb0 = scopeHit(b, grp.key) ? 1 : 0;
+      if (sa0 !== sb0) return sa0 - sb0;
     }
     if (force) {
       if (a.forcedCount !== b.forcedCount) return a.forcedCount - b.forcedCount; // 连勤次数少的先补
@@ -542,7 +583,7 @@ function buildSchedule(cfg) {
       { key: 'zizhuhou', title: '自助后', need: plannedNeed.zizhuhou, def: POST_DEFS[3] }
     ];
 
-    var typeMutexUsed = { manual: false, express: false };
+    var usedScopes = { manual: false, fenliu: false, zizhuqian: false, zizhuhou: false, express: false };
     var waveMutexFallback = 0;
 
     groups.forEach(function (grp) { grp.people = []; grp.got = 0; });
@@ -572,20 +613,24 @@ function buildSchedule(cfg) {
         forced: !!p._forced
       };
       grp.people.push({ i: p.i, name: p.name, forced: !!p._forced, pin: p.pinKeys.length > 0 });
-      if (mutexSet[p.name]) typeMutexUsed[grp.def.type] = true;
+      SCOPE_OF[grp.key].forEach(function (k) { if (p.inScope[k]) usedScopes[k] = true; });
     }
 
     // 1) 锁定多个岗的人：先排到他「本轮轮到」的岗，让几个锁定岗轮着来
     groups.forEach(function (grp) {
       if (grp.need <= 0) return;
-      var cap = grp.need - grp.people.length;
-      if (cap <= 0) return;
-      var cands = ready.filter(function (p) {
+      var cands = orderPool(ready.filter(function (p) {
         if (used[p.i]) return false;
         if (!p.pinKeys.length) return false;
         return p.pinKeys[p.pinTurn] === grp.key;
-      });
-      orderPool(cands, grp, false, typeMutexUsed[grp.def.type]).slice(0, cap).forEach(function (p) { assignPerson(p, grp); });
+      }), grp, false, postScopeUsed(usedScopes, grp.key));
+      for (var ci = 0; ci < cands.length; ci++) {          // 逐个放，边放边判互斥
+        if (grp.people.length >= grp.need) break;
+        var cp = cands[ci];
+        if (used[cp.i]) continue;
+        if (blockedByMutex(cp, grp.key, usedScopes)) continue; // 该范围本轮已有同组的人，交给后面的阶段判断是否让步
+        assignPerson(cp, grp);
+      }
     });
 
     // 2) 其余岗位依次补人：先机动人员 → 锁定人员 → 放宽互斥 → 叫回连勤
@@ -603,18 +648,118 @@ function buildSchedule(cfg) {
         var cand = st.pool.filter(function (p) {
           if (used[p.i]) return false;
           if (p.pinKeys.length && !hasPin(p, grp.key)) return false; // 锁在别的岗的人不来这个岗
-          if (st.strictMutex && p.mutex && typeMutexUsed[grp.def.type]) return false; // 互斥：同一大类只放一个
+          if (st.strictMutex && blockedByMutex(p, grp.key, usedScopes)) return false; // 互斥：同一范围只放一人
           return true;
         });
-        var add = orderPool(cand, grp, st.force, typeMutexUsed[grp.def.type]).slice(0, needN);
+        var add = orderPool(cand, grp, st.force, postScopeUsed(usedScopes, grp.key)).slice(0, needN);
         add.forEach(function (p) {
           if (st.force) p._forced = true;
-          if (p.mutex && typeMutexUsed[grp.def.type]) waveMutexFallback += 1; // 记下互斥让步
+          if (blockedByMutex(p, grp.key, usedScopes)) waveMutexFallback += 1; // 记下互斥让步
           assignPerson(p, grp);
         });
       });
       grp.got = grp.people.length;
     });
+
+    // 互斥修复：有空岗/可互换时，把重复落在同一互斥范围的人挪开（保岗优先，空岗不可接受，互斥尽量满足）
+    (function repairMutexWave() {
+      function personOf(i) {
+        for (var x = 0; x < persons.length; x++) if (persons[x].i === i) return persons[x];
+        return null;
+      }
+      function postsOf(k) {
+        return groups.filter(function (g) { return k === 'express' ? g.key !== 'manual' : g.key === k; });
+      }
+      function conflictAdd(p, g) {
+        var sc = SCOPE_OF[g.key] || [g.key];
+        for (var i = 0; i < sc.length; i++) {
+          var sk = sc[i];
+          if (!p.inScope[sk]) continue;
+          var hit = 0;
+          postsOf(sk).forEach(function (gg) {
+            gg.people.forEach(function (q) { if (q.i !== p.i && scopeSet[sk][q.name]) hit += 1; });
+          });
+          if (hit > 0) return true;
+        }
+        return false;
+      }
+      function conflictCount(k) {
+        var hit = 0;
+        postsOf(k).forEach(function (gg) {
+          gg.people.forEach(function (q) { if (scopeSet[k][q.name]) hit += 1; });
+        });
+        return hit;
+      }
+      var guard = 0, changed = true;
+      while (changed && guard < 24) {
+        changed = false; guard++;
+        for (var si = 0; si < MUTEX_SCOPES.length && !changed; si++) {
+          var k = MUTEX_SCOPES[si];
+          if (conflictCount(k) <= 1) continue;
+          var list = postsOf(k);
+          for (var gi = 0; gi < list.length && !changed; gi++) {
+            var g = list[gi];
+            for (var qi = g.people.length - 1; qi >= 0 && !changed; qi--) {
+              var holder = g.people[qi];
+              if (!scopeSet[k][holder.name]) continue;
+              var mp = personOf(holder.i);
+              if (!mp || mp.pinKeys.length) continue;             // 锁岗的人不动
+              // 与另一个岗的人互换（双方都不锁岗、换完都不冲突；只换不挪，保证不产生空岗）
+              for (var gk = 0; gk < groups.length && !changed; gk++) {
+                var g3 = groups[gk];
+                if (g3 === g || g3.need <= 0 || !g3.people.length) continue;
+                for (var qj = 0; qj < g3.people.length && !changed; qj++) {
+                  var other = g3.people[qj];
+                  if (scopeSet[k][other.name]) continue;
+                  var op = personOf(other.i);
+                  if (!op || op.pinKeys.length) continue;
+                  g.people.splice(qi, 1);
+                  g3.people.splice(qj, 1);
+                  if (!conflictAdd(mp, g3) && !conflictAdd(op, g)) {
+                    g3.people.push(holder);
+                    g.people.push(other);
+                    changed = true;
+                  } else {
+                    g.people.splice(qi, 0, holder);
+                    g3.people.splice(qj, 0, other);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      // 修完之后按实际结果重算「互斥让步」数，避免把已换开的也算成让步
+      waveMutexFallback = 0;
+      MUTEX_SCOPES.forEach(function (k) {
+        var hit = 0;
+        postsOf(k).forEach(function (gg) {
+          gg.people.forEach(function (q) { if (scopeSet[k][q.name]) hit += 1; });
+        });
+        if (hit > 1) waveMutexFallback += hit - 1;
+      });
+      // 挪动/互换后同步每人本轮的格子和休息计时
+      groups.forEach(function (g) {
+        g.people.forEach(function (item) {
+          var pp = personOf(item.i);
+          if (!pp) return;
+          pp.cells[w.index] = {
+            role: g.key === 'manual' ? 'manual' : 'express',
+            slotKey: g.key, slotName: g.title,
+            shortName: g.def.short, color: g.def.color, soft: g.def.soft, text: g.def.text,
+            dur: w.dur, forced: !!item.forced
+          };
+          pp.lastSlot = g.key;
+          pp.lastType = g.def.type;
+          pp.availableAt = w.end + (g.key === 'manual' ? C.restManual : C.restExpress);
+          if (pp.pinKeys.length > 1) {
+            var nt = pp.pinKeys.indexOf(g.key) + 1;
+            pp.pinTurn = nt >= pp.pinKeys.length ? 0 : nt;
+          }
+        });
+        g.got = g.people.length;
+      });
+    })();
 
     var restPeople = [];
     persons.forEach(function (p) {
@@ -749,7 +894,7 @@ function minHeadcountFor(cfg, maxTry) {
     var r = buildSchedule({
       start: cfg.start, end: cfg.end, counts: cfg.counts, duty: cfg.duty,
       restManual: cfg.restManual, restExpress: cfg.restExpress,
-      pins: cfg.pins, mutex: cfg.mutex,
+      pins: cfg.pins, mutexMap: cfg.mutexMap,
       people: defaultPeople(n), seed: cfg.seed
     });
     if (r.stats.vacancyTimes === 0 && r.stats.forcedTimes === 0) return n;
@@ -814,7 +959,7 @@ if (typeof window !== 'undefined') {
     fenliu: 1, zizhuqian: 1, zizhuhou: 1,
     duty: 50, restManual: 10, restExpress: 30,
     names: '', view: 'groups', seed: Math.floor(Math.random() * 1000000000),
-    pinOn: false, pins: {}, mutexOn: false, mutex: [],
+    pinOn: false, pins: {}, mutexOn: false, mutexMap: { manual: [], fenliu: [], zizhuqian: [], zizhuhou: [], express: [] },
     dragOn: false, moves: {}, moveSig: '', movesCleared: false
   };
   var last = null;
@@ -840,13 +985,18 @@ if (typeof window !== 'undefined') {
         if (v && v.length) pins[n] = v.slice();
       });
     }
-    var mutex = state.mutexOn ? state.mutex.filter(function (n) { return people.indexOf(n) >= 0; }) : [];
+    var mutexMap = { manual: [], fenliu: [], zizhuqian: [], zizhuhou: [], express: [] };
+    if (state.mutexOn) {
+      ['manual', 'fenliu', 'zizhuqian', 'zizhuhou', 'express'].forEach(function (k) {
+        mutexMap[k] = (state.mutexMap[k] || []).filter(function (n) { return people.indexOf(n) >= 0; });
+      });
+    }
     return {
       start: state.start, end: state.end,
       counts: { manual: state.manual, fenliu: state.fenliu, zizhuqian: state.zizhuqian, zizhuhou: state.zizhuhou },
       duty: state.duty, restManual: state.restManual, restExpress: state.restExpress,
       people: people,
-      pins: pins, mutex: mutex,
+      pins: pins, mutexMap: mutexMap,
       seed: state.seed
     };
   }
@@ -866,7 +1016,8 @@ if (typeof window !== 'undefined') {
 
   function movesSignature(res) {
     return res.config.people.join(',') + '|' + res.waves.length + '|' +
-      JSON.stringify(res.stats.plannedNeed) + '|' + res.config.seed;
+      JSON.stringify(res.stats.plannedNeed) + '|' + res.config.seed + '|' +
+      JSON.stringify(res.config.pins || {}) + '|' + JSON.stringify(res.config.mutexMap || {});
   }
 
   function applyMoves(res) {
@@ -952,6 +1103,32 @@ if (typeof window !== 'undefined') {
     res.stats.manualMoves = applied;
   }
 
+  // 手动调整后是否打破了岗位互斥（手动优先，只提示）
+  function countMutexBreaks(res) {
+    var map = res.config.mutexMap || {};
+    var scopes = ['manual', 'fenliu', 'zizhuqian', 'zizhuhou', 'express'];
+    var total = 0;
+    res.waves.forEach(function (w) {
+      var posts = { manual: [], fenliu: [], zizhuqian: [], zizhuhou: [], express: [] };
+      w.groups.forEach(function (g) {
+        g.people.forEach(function (p) {
+          posts[g.key].push(p.name);
+          if (g.key !== 'manual') posts.express.push(p.name);
+        });
+      });
+      var broken = 0;
+      scopes.forEach(function (k) {
+        var sel = map[k] || [];
+        if (sel.length < 2) return;
+        var hit = posts[k].filter(function (n) { return sel.indexOf(n) >= 0; }).length;
+        if (hit > 1) broken += hit - 1;
+      });
+      w.mutexBroken = broken;
+      total += broken;
+    });
+    return total;
+  }
+
   function waveAssign(wi) {
     var map = {};
     if (!last) return map;
@@ -990,6 +1167,17 @@ if (typeof window !== 'undefined') {
     render();
   }
 
+  var MX_LABEL = { manual: '人工岗', fenliu: '分流', zizhuqian: '自助前', zizhuhou: '自助后', express: '快捷整体' };
+
+  function mxSummary(c) {
+    var out = [];
+    ['manual', 'fenliu', 'zizhuqian', 'zizhuhou', 'express'].forEach(function (k) {
+      var arr = (c.mutexMap && c.mutexMap[k]) || [];
+      if (arr.length) out.push(MX_LABEL[k] + ' ' + arr.join('/'));
+    });
+    return out.length ? out.join('；') : '无';
+  }
+
   function renderRules() {
     var names = S.parseNames(state.names);
     if (!names.length) names = S.defaultPeople(state.headcount);
@@ -1006,9 +1194,14 @@ if (typeof window !== 'undefined') {
         }).join('') + '</div>';
     }).join('');
 
-    $('mutexBox').innerHTML = names.map(function (n) {
-      var on = state.mutex.indexOf(n) >= 0;
-      return '<button type="button" class="mchip' + (on ? ' on' : '') + '" data-mutex="' + n + '">' + n + '</button>';
+    var MX_ROWS = keys.concat(['express']);
+    $('mutexBox').innerHTML = MX_ROWS.map(function (k) {
+      var cur = state.mutexMap[k] || [];
+      return '<div class="mx-row"><span class="pin-name">' + MX_LABEL[k] + '</span>' +
+        names.map(function (n) {
+          var on = cur.indexOf(n) >= 0;
+          return '<button type="button" class="mchip' + (on ? ' on' : '') + '" data-mutex-person="' + n + '" data-mutex-scope="' + k + '">' + n + '</button>';
+        }).join('') + '</div>';
     }).join('');
 
     $('pinBox').classList.toggle('off', !state.pinOn);
@@ -1022,10 +1215,13 @@ if (typeof window !== 'undefined') {
     var c = res.config, st = res.stats;
     var base = { start: c.start, end: c.end, duty: c.duty, restManual: c.restManual, restExpress: c.restExpress };
     var pinCount = Object.keys(c.pins || {}).length;
-    var mxCount = (c.mutex || []).length;
+    var mxCount = 0;
+    ['manual', 'fenliu', 'zizhuqian', 'zizhuhou', 'express'].forEach(function (k) {
+      if (((c.mutexMap && c.mutexMap[k]) || []).length) mxCount += 1;
+    });
     var extra = '';
     if (pinCount) extra += '　已锁定 ' + pinCount + ' 人的岗位。';
-    if (mxCount >= 2) extra += '　已设互斥 ' + mxCount + ' 人。';
+    if (mxCount > 0) extra += '　已设岗位互斥：' + mxSummary(c) + '。';
     if (st.mutexFallbacks > 0) extra += '　其中互斥有 ' + st.mutexFallbacks + ' 次没能错开（保岗为先作了让步）。';
     if (st.reduced) {
       return '人比岗位少：' + st.peopleCount + ' 人撑不起 ' + st.needCount + ' 个岗，已自动压成 人工' +
@@ -1034,10 +1230,10 @@ if (typeof window !== 'undefined') {
     }
     if (st.vacancyTimes > 0) return '有 ' + st.vacancyTimes + ' 个岗次没人，需要加人或减少岗位。' + extra;
     if (st.forcedTimes > 0) {
-      var zero = S.minHeadcountFor({ counts: c.counts, start: base.start, end: base.end, duty: base.duty, restManual: base.restManual, restExpress: base.restExpress, pins: c.pins, mutex: c.mutex, seed: c.seed }, 40);
+      var zero = S.minHeadcountFor({ counts: c.counts, start: base.start, end: base.end, duty: base.duty, restManual: base.restManual, restExpress: base.restExpress, pins: c.pins, mutexMap: c.mutexMap, seed: c.seed }, 40);
       var altCounts = { manual: 1, fenliu: c.counts.fenliu, zizhuqian: c.counts.zizhuqian, zizhuhou: c.counts.zizhuhou };
       var alt = c.counts.manual > 1
-        ? S.minHeadcountFor({ counts: altCounts, start: base.start, end: base.end, duty: base.duty, restManual: base.restManual, restExpress: base.restExpress, pins: c.pins, mutex: c.mutex, seed: c.seed }, 40)
+        ? S.minHeadcountFor({ counts: altCounts, start: base.start, end: base.end, duty: base.duty, restManual: base.restManual, restExpress: base.restExpress, pins: c.pins, mutexMap: c.mutexMap, seed: c.seed }, 40)
         : -1;
       var t = '每轮 ' + st.plannedCount + ' 个岗都有人；有 ' + st.forcedTimes + ' 人次连勤（上一轮刚下勤又被叫回顶岗），叫回时优先选被叫回最少的人。';
       if (zero > 0 && zero > st.peopleCount) {
@@ -1127,9 +1323,11 @@ if (typeof window !== 'undefined') {
 
     var note = $('notice');
     var noteTxt = noticeText(cfg, res);
+    var mxBroken = countMutexBreaks(res);
     if (st.manualMoves > 0) noteTxt += '　已手动调整 ' + st.manualMoves + ' 轮的内容，其余仍按系统原排法。';
     if (state.movesCleared) noteTxt += '　参数或重排变化后，之前的手动调整已清空。';
     if (st.manualMoves > 0 && st.vacancyTimes > 0) noteTxt += '　手动调整后有 ' + st.vacancyTimes + ' 个岗次空缺，把备勤的人拖过去就能补上。';
+    if (mxBroken > 0) noteTxt += '　手动调整后有 ' + mxBroken + ' 处打破了岗位互斥（手动调整优先，这里只提示）。';
     note.textContent = noteTxt;
     note.className = (st.vacancyTimes > 0 || st.forcedTimes > 0 || st.reduced) ? 'notice warn' : 'notice';
     document.body.classList.toggle('dragmode', !!state.dragOn && state.view === 'groups');
@@ -1188,7 +1386,9 @@ if (typeof window !== 'undefined') {
     var list = S.parseNames(this.value);
     var n = list.length;
     if (n) { state.headcount = n; sync(); }
-    state.mutex = state.mutex.filter(function (x) { return list.indexOf(x) >= 0; });
+    ['manual', 'fenliu', 'zizhuqian', 'zizhuhou', 'express'].forEach(function (k) {
+      state.mutexMap[k] = (state.mutexMap[k] || []).filter(function (x) { return list.indexOf(x) >= 0; });
+    });
     var keptPins = {};
     Object.keys(state.pins).forEach(function (k) { if (list.indexOf(k) >= 0) keptPins[k] = state.pins[k]; });
     state.pins = keptPins;
@@ -1223,11 +1423,14 @@ if (typeof window !== 'undefined') {
     renderRules(); render();
   });
   $('mutexBox').addEventListener('click', function (e) {
-    var b = e.target && e.target.closest ? e.target.closest('button[data-mutex]') : null;
+    var b = e.target && e.target.closest ? e.target.closest('button[data-mutex-person]') : null;
     if (!b) return;
-    var n = b.getAttribute('data-mutex');
-    var k = state.mutex.indexOf(n);
-    if (k >= 0) state.mutex.splice(k, 1); else state.mutex.push(n);
+    var n = b.getAttribute('data-mutex-person');
+    var sc = b.getAttribute('data-mutex-scope');
+    var arr = (state.mutexMap[sc] || []).slice();
+    var idx = arr.indexOf(n);
+    if (idx >= 0) arr.splice(idx, 1); else arr.push(n);
+    state.mutexMap[sc] = arr;
     renderRules(); render();
   });
   $('btnGen').addEventListener('click', function () {
@@ -1251,7 +1454,7 @@ if (typeof window !== 'undefined') {
         return n + '→' + arr.map(function (k) { return L[k] || k; }).join('/');
       }).join('；') + '\n';
     }
-    if ((c.mutex || []).length >= 2) txt += '互斥（不同大类同时上勤）：' + c.mutex.join('、') + '\n';
+    if (mxSummary(c) !== '无') txt += '互斥（按岗位）：' + mxSummary(c) + '\n';
     txt += '\n';
     txt += S.waveText(last);
     navigator.clipboard.writeText(txt).then(function () {
