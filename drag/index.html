@@ -215,7 +215,7 @@
         <label class="switch"><input type="checkbox" id="pinOn" /><span></span></label>
       </div>
       <div class="rules off" id="pinBox"></div>
-      <div class="hint">一人可点选一个或多个岗位（如「人工 + 自助后」）；一个都不点 = 不限制。锁定后他只在这些岗位上勤，若这些岗都满了就备勤。</div>
+      <div class="hint">一人可点选一个或多个岗位（如「人工 + 自助后」）；一个都不点 = 不限制。锁定后他只在这些岗位上勤，几个锁定岗之间轮着换，轮到他备勤时由别人顶岗，不会连着排同一个人。</div>
     </div>
 
     <div class="group">
@@ -291,7 +291,7 @@
         <div class="kpi"><b id="kWaves">0 轮</b><small>轮次</small></div>
         <div class="kpi"><b id="kAvg">0分</b><small>人均上勤</small></div>
         <div class="kpi" id="kGapBox"><b id="kGap">无</b><small>岗位空缺</small></div>
-        <div class="kpi" id="kForceBox"><b id="kForce">无</b><small>连勤</small></div>
+        <div class="kpi" id="kForceBox"><b id="kForce">无</b><small>连续上勤</small></div>
       </div>
     </div>
 
@@ -309,13 +309,13 @@
       <div class="notice" id="notice"></div>
     </div>
 
-    <div class="foot">人工 → 快捷 → 备勤 循环　·　每轮 <span id="footDuty">50</span> 分钟　·　首轮随机定序，之后按队列顺序轮，岗位优先不空　·　「补」= 上一轮刚下勤被叫回</div>
+    <div class="foot">人工 → 快捷 → 备勤 循环　·　每轮 <span id="footDuty">50</span> 分钟　·　首轮随机定序，之后按队列顺序轮　·　快捷不连着站，连着上勤最多两轮且必须换大类</div>
   </main>
 </div>
 
 <script>
 /**
- * 一天排班核心算法 v5（保岗优先 + 队列顺序轮转 + 首轮随机）
+ * 一天排班核心算法 v6（保岗优先 + 队列顺序轮转 + 首轮随机 + 连续上勤硬规则）
  *
  * 规则：
  *   1. 班次切成若干「轮次」，每轮上勤 duty 分钟（默认 50），末轮可短于 duty
@@ -323,10 +323,11 @@
  *   3. 硬规则：只要人够，每个岗位每一轮都必须有人 —— 岗位不空
  *   4. 顺序：第一轮的人员顺序随机打散（每次生成可换），之后固定一个轮转队列：
  *      本轮没上勤的人排在队首，本轮上勤的人排到队尾，按队列先后派人 —— 有秩序、可预期
- *   5. 大类交替：同一人尽量 人工 → 快捷 → 备勤 这样转，不让人连续待在同一大类
- *   6. 连勤控制：人手不够时叫回刚下勤的人，按「连勤次数少的先」+ 队列顺序，
- *      避免总是同一个人被反复叫回
- *   7. 人工岗弹性：人数不足时自动把人工岗从 N 人压到更少（最低 1 人→仍不够就 0），
+ *   5. 大类交替：同一人 人工 → 快捷 → 备勤 这样转，不让人连续待在同一大类
+ *   6. 连续上勤硬规则：上完快捷（分流/自助前/自助后）下一轮只能去人工或备勤，不能连着站快捷；
+ *      连续上勤最多两轮，且两轮必须换大类（人工→快捷 或 快捷→人工），不会出现 人工-快捷-人工 三连
+ *   7. 固定岗位：锁定的人只在自己锁的岗上勤，几个锁定岗之间轮着来；轮到他备勤时由别人顶岗，不硬叫回
+ *   8. 人工岗弹性：人数不足时自动把人工岗从 N 人压到更少（最低 1 人→仍不够就 0），
  *      先保住快捷三岗
  */
 function mulberry32(a) {
@@ -439,10 +440,29 @@ function blockedByMutex(p, key, usedScopes) {
   return false;
 }
 
+// —— 连续上勤硬规则 ——
+// 1) 上完快捷（分流/自助前/自助后）下一轮必须换人工或备勤，不能连着站快捷；
+// 2) 连续上勤最多两轮，而且这两轮必须换大类。
+//    所以「人工→快捷」「快捷→人工」可以连一轮，「快捷→快捷」「人工→人工」都不行。
+function prevWorkOf(p, w) { return p.lastWave === w.index - 1 ? (p.consecCount || 0) : 0; }
+function typeOKFor(p, def, w) {
+  var prev = prevWorkOf(p, w);
+  if (!prev) return true;              // 上一轮在备勤，随时能上
+  if (prev >= 2) return false;         // 已经连了两轮，必须备勤一轮
+  return p.lastType !== def.type;      // 连着的那一轮必须换大类
+}
+function canWorkNow(p, grp, w) { return typeOKFor(p, grp.def, w); }
+function swapTypeOK(p, def) {          // 互斥互换时也要守住连续上勤规则
+  if (!p._prevWork) return true;
+  if (p._prevWork >= 2) return false;
+  return p._prevType !== def.type;
+}
+
 function buildSchedule(cfg) {
   var C = normalize(cfg);
   var T = C.totalMinutes;
   var duty = C.duty;
+  var curWave = null;   // 当前这一轮，排序时用来判断「上一轮是否也在上勤」
 
   var raw = [];
   var t = 0;
@@ -456,7 +476,7 @@ function buildSchedule(cfg) {
   for (var i = 0; i < C.people.length; i++) {
     persons.push({
       i: i, name: C.people[i], lastWave: -999, availableAt: 0,
-      workCount: 0, runCount: 0, forcedCount: 0,
+      workCount: 0, runCount: 0, forcedCount: 0, consecCount: 0, _prevWork: 0, _prevType: null,
       lastSlot: null, lastType: null, cells: [], workMinutes: 0, _forced: false
     });
   }
@@ -515,9 +535,13 @@ function buildSchedule(cfg) {
   }
 
   function cmpPerson(a, b, grp, force, mutexUsed) {
+    // 排序权重一致：固定岗的人不额外插队，先看谁更该上（上一轮歇过的优先）
+    var fa = curWave ? (prevWorkOf(a, curWave) ? 1 : 0) : 0;
+    var fb = curWave ? (prevWorkOf(b, curWave) ? 1 : 0) : 0;
+    if (fa !== fb) return fa - fb;
     var pa0 = pinRank(a, grp.key);
     var pb0 = pinRank(b, grp.key);
-    if (pa0 !== pb0) return pa0 - pb0; // 锁定此岗（且轮到该岗）的人优先排
+    if (pa0 !== pb0) return pa0 - pb0; // 同等条件下才看是不是轮到自己锁定的岗
     if (mutexUsed) { // 该岗位的互斥范围里已经有人了，尽量换别人
       var sa0 = scopeHit(a, grp.key) ? 1 : 0;
       var sb0 = scopeHit(b, grp.key) ? 1 : 0;
@@ -566,11 +590,11 @@ function buildSchedule(cfg) {
     var periodEnd = C.startMinutes + w.end;
 
     var used = {};
-    var ready = [], fallback = [];
+    curWave = w;
     persons.forEach(function (p) {
       p._forced = false;
-      if (p.availableAt <= w.start && p.lastWave <= w.index - 2) ready.push(p);
-      else fallback.push(p);
+      p._prevWork = prevWorkOf(p, w);                  // 上一轮是否也在上勤
+      p._prevType = p._prevWork ? p.lastType : null;    // 上一轮上的是哪一大类
     });
 
     var manualWant = C.counts.manual;
@@ -587,9 +611,12 @@ function buildSchedule(cfg) {
     var waveMutexFallback = 0;
 
     groups.forEach(function (grp) { grp.people = []; grp.got = 0; });
+    // 补人顺序：快捷三岗最挑人（刚站过快捷的不能再上），先排它们；人工岗最灵活，放最后
+    var fillOrder = [groups[1], groups[2], groups[3], groups[0]];
 
     function assignPerson(p, grp) {
       used[p.i] = 1;
+      p.consecCount = prevWorkOf(p, w) ? (p.consecCount || 0) + 1 : 1;
       p.lastWave = w.index;
       p.lastSlot = grp.key;
       p.lastType = grp.def.type;
@@ -616,48 +643,32 @@ function buildSchedule(cfg) {
       SCOPE_OF[grp.key].forEach(function (k) { if (p.inScope[k]) usedScopes[k] = true; });
     }
 
-    // 1) 锁定多个岗的人：先排到他「本轮轮到」的岗，让几个锁定岗轮着来
-    groups.forEach(function (grp) {
-      if (grp.need <= 0) return;
-      var cands = orderPool(ready.filter(function (p) {
-        if (used[p.i]) return false;
-        if (!p.pinKeys.length) return false;
-        return p.pinKeys[p.pinTurn] === grp.key;
-      }), grp, false, postScopeUsed(usedScopes, grp.key));
-      for (var ci = 0; ci < cands.length; ci++) {          // 逐个放，边放边判互斥
-        if (grp.people.length >= grp.need) break;
-        var cp = cands[ci];
-        if (used[cp.i]) continue;
-        if (blockedByMutex(cp, grp.key, usedScopes)) continue; // 该范围本轮已有同组的人，交给后面的阶段判断是否让步
-        assignPerson(cp, grp);
-      }
-    });
-
-    // 2) 其余岗位依次补人：先机动人员 → 锁定人员 → 放宽互斥 → 叫回连勤
-    groups.forEach(function (grp) {
+    // 岗位依次补人：先排最挑人的快捷三岗，人工岗最后（它谁都能顶）
+    // 连续上勤是硬规则：刚站过快捷的人不会再排进快捷；锁定多岗的人也只是「轮到才上」，
+    // 上一轮刚下勤的人排在所有歇过的人后面 —— 锁了几个岗也不会被一直循环排上勤
+    fillOrder.forEach(function (grp) {
       if (grp.need <= 0) { grp.got = grp.people.length; return; }
-      var stages = [
-        { pool: ready.filter(function (p) { return !p.pinKeys.length; }), strictMutex: true, force: false },
-        { pool: ready, strictMutex: true, force: false },
-        { pool: ready, strictMutex: false, force: false },
-        { pool: fallback, strictMutex: false, force: true }
-      ];
-      stages.forEach(function (st) {
-        var needN = grp.need - grp.people.length;
-        if (needN <= 0) return;
-        var cand = st.pool.filter(function (p) {
+      var strictList = [true, false];
+      for (var sIdx = 0; sIdx < strictList.length && grp.people.length < grp.need; sIdx++) {
+        var strict = strictList[sIdx];
+        var cand = persons.filter(function (p) {
           if (used[p.i]) return false;
-          if (p.pinKeys.length && !hasPin(p, grp.key)) return false; // 锁在别的岗的人不来这个岗
-          if (st.strictMutex && blockedByMutex(p, grp.key, usedScopes)) return false; // 互斥：同一范围只放一人
+          if (p.pinKeys.length && p.pinKeys[p.pinTurn] !== grp.key) return false; // 锁定的人本轮只上「轮到」的那个锁定岗，几个锁定岗轮着来
+          if (!canWorkNow(p, grp, w)) return false;                     // 快捷不连站、连着上勤最多两轮
+          if (strict && blockedByMutex(p, grp.key, usedScopes)) return false;
           return true;
         });
-        var add = orderPool(cand, grp, st.force, postScopeUsed(usedScopes, grp.key)).slice(0, needN);
-        add.forEach(function (p) {
-          if (st.force) p._forced = true;
-          if (blockedByMutex(p, grp.key, usedScopes)) waveMutexFallback += 1; // 记下互斥让步
-          assignPerson(p, grp);
-        });
-      });
+        var ordered = orderPool(cand, grp, false, postScopeUsed(usedScopes, grp.key));
+        for (var ai = 0; ai < ordered.length && grp.people.length < grp.need; ai++) {
+          var ap = ordered[ai];
+          if (used[ap.i]) continue;
+          if (blockedByMutex(ap, grp.key, usedScopes)) {
+            if (strict) continue;
+            waveMutexFallback += 1;   // 真的没人了才让步
+          }
+          assignPerson(ap, grp);
+        }
+      }
       grp.got = grp.people.length;
     });
 
@@ -715,7 +726,7 @@ function buildSchedule(cfg) {
                   if (!op || op.pinKeys.length) continue;
                   g.people.splice(qi, 1);
                   g3.people.splice(qj, 1);
-                  if (!conflictAdd(mp, g3) && !conflictAdd(op, g)) {
+                  if (!conflictAdd(mp, g3) && !conflictAdd(op, g) && swapTypeOK(mp, g3.def) && swapTypeOK(op, g.def)) {
                     g3.people.push(holder);
                     g.people.push(other);
                     changed = true;
@@ -824,7 +835,7 @@ function buildSchedule(cfg) {
     });
 
     persons.forEach(function (p) {
-      if (used[p.i]) p.runCount += 1; else p.runCount = 0;
+      if (used[p.i]) { p.runCount += 1; } else { p.runCount = 0; p.consecCount = 0; }
     });
   });
 
@@ -1228,7 +1239,7 @@ if (typeof window !== 'undefined') {
         st.plannedNeed.manual + ' 人、分流' + st.plannedNeed.fenliu + '、自助前' + st.plannedNeed.zizhuqian +
         '、自助后' + st.plannedNeed.zizhuhou + '。加人就能恢复原岗位数。' + extra;
     }
-    if (st.vacancyTimes > 0) return '有 ' + st.vacancyTimes + ' 个岗次没人，需要加人或减少岗位。' + extra;
+    if (st.vacancyTimes > 0) return '有 ' + st.vacancyTimes + ' 个岗次没人：按「快捷不连着站、连着上勤最多两轮」的规矩，能换的人不够顶这一格，需要加人、减岗，或手动把备勤的人拖过去。' + extra;
     if (st.forcedTimes > 0) {
       var zero = S.minHeadcountFor({ counts: c.counts, start: base.start, end: base.end, duty: base.duty, restManual: base.restManual, restExpress: base.restExpress, pins: c.pins, mutexMap: c.mutexMap, seed: c.seed }, 40);
       var altCounts = { manual: 1, fenliu: c.counts.fenliu, zizhuqian: c.counts.zizhuqian, zizhuhou: c.counts.zizhuhou };
@@ -1250,7 +1261,7 @@ if (typeof window !== 'undefined') {
       }
       return t + extra;
     }
-    return '每轮 ' + st.plannedCount + ' 个岗都有人，' + st.peopleCount + ' 人轮得开，人人上勤后都备勤了一轮。' + extra;
+    return '每轮 ' + st.plannedCount + ' 个岗都有人，' + st.peopleCount + ' 人轮得开，上完快捷的都换了人工或备勤，没有人连着站快捷。' + extra;
   }
 
   function render() {
@@ -1269,8 +1280,8 @@ if (typeof window !== 'undefined') {
     $('kAvg').textContent = Math.round(st.avgDuty) + '分';
     $('kGap').textContent = st.vacancyTimes > 0 ? st.vacancyTimes + ' 岗次' : '无';
     $('kGapBox').classList.toggle('bad', st.vacancyTimes > 0);
-    $('kForce').textContent = st.forcedTimes > 0 ? st.forcedTimes + ' 人次' : '无';
-    $('kForceBox').classList.toggle('bad', st.forcedTimes > 0);
+    $('kForce').textContent = st.maxRun > 1 ? '最多 ' + st.maxRun + ' 轮' : '无';
+    $('kForceBox').classList.toggle('bad', st.maxRun > 2);
     $('footDuty').textContent = c.duty;
 
     // 三大类
